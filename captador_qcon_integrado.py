@@ -1,0 +1,2006 @@
+﻿# scrape_qconcursos_brave_marcadores_gui_cdp.py
+# GUI sem barra de título + alça para arrastar; contadores em tempo real; reinjeção pós-filtro
+from pathlib import Path
+import ctypes
+import argparse
+import json, os, re, time, subprocess, queue, socket, sys, shutil, tempfile, traceback
+from datetime import datetime
+from urllib.parse import urlparse
+from urllib.request import urlopen
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
+import tkinter as tk
+from tkinter import ttk, messagebox
+from tkinter import font as tkfont  # [NOVO] para ajustar fonte das labels
+from core import DATA_ROOT
+from questions import (
+    DEFAULT_LEVELS,
+    MODALIDADE_CERTO_ERRADO,
+    MODALIDADE_MULTIPLA_ESCOLHA,
+    QUESTION_MODALITIES,
+    list_materials,
+    list_metadata_options,
+    load_complete_qids,
+    media_root_path,
+    save_question_to_bank,
+)
+
+# =============== BASE DIR (ao lado do .exe) ===============
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
+
+# =============== CONFIG ===============
+# [AJUSTE #0] Removido path hardcoded do Brave. Agora detectamos Brave/Chrome dinamicamente.
+HOME_URL = "https://www.qconcursos.com/questoes-de-concursos/questoes"
+LOGIN_CHECK_SELECTOR = "body[data-is-user-signed-in='true']"
+
+# CDP
+DEVTOOLS_HOST = "127.0.0.1"  # evita ::1
+PREFERRED_DEVTOOLS_PORT = 9222
+
+# >>> INÍCIO: escolha automática de porta livre <<<
+def _pick_free_port(start=9222, end=9230, host=DEVTOOLS_HOST, timeout=0.2):
+    """Retorna a primeira porta livre no intervalo [start, end]."""
+    for port in range(start, end + 1):
+        try:
+            s = socket.create_connection((host, port), timeout=timeout)
+            s.close()
+        except Exception:
+            return port  # conectar falhou: porta livre
+    return start  # fallback (pode falhar depois, mas não altera o restante do fluxo)
+
+DEVTOOLS_PORT = PREFERRED_DEVTOOLS_PORT
+DEVTOOLS_URL = f"http://{DEVTOOLS_HOST}:{DEVTOOLS_PORT}"
+# >>> FIM: escolha automática de porta livre <<<
+
+# Posição inicial do painel (canto inferior direito, com margem)
+PANEL_MARGIN_X = 24
+PANEL_MARGIN_Y = 60
+
+SELECTORS = {
+    "card": ".js-question-item",
+    "ano": ".q-question-info > span:nth-child(1)",
+    "banca": ".q-question-info span:nth-child(2) > a",
+    "enunciado": ".q-question-enunciation",
+    "alternativas": ".q-radio-button",
+    "altA_click": "div:nth-child(2) > .q-radio-button",
+    "btn_responder": ".js-answer-btn",
+    "gabarito_after_click": ".js-question-right-answer",
+    # [NOVO QID] seletor do ID da questão no cabeçalho
+    "qid": ".q-question-header .q-id a",
+}
+
+# [AJUSTE #2] Dados operacionais fora da pasta de código
+MEDIA_DIR = DATA_ROOT / "midia-captador"
+
+# [AJUSTE #3] Perfil de automação separado fora da pasta do projeto
+AUTOMATION_USER_DATA_DIR = DATA_ROOT / "perfil"
+
+# [AJUSTE #4] Logs de erro fora da pasta do projeto
+LOGS_DIR = DATA_ROOT / "logs_erro"
+def parse_args():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--materia", default="")
+    parser.add_argument("--assunto", default="")
+    parser.add_argument("--assunto-option", action="append", default=[])
+    parser.add_argument("--assuntos-map-json", default="")
+    parser.add_argument("--missing-content-json", default="")
+    parser.add_argument("--nivel", default="")
+    parser.add_argument("--modalidade", default="")
+    parser.add_argument("--session-only", action="store_true")
+    parser.add_argument("--session-output", default="")
+    return parser.parse_args()
+
+
+ARGS = parse_args()
+
+
+def parse_subject_map(raw: str) -> dict[str, list[str]]:
+    raw = str(raw or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for materia, assuntos in data.items():
+        materia_txt = str(materia or "").strip()
+        if not materia_txt:
+            continue
+        if not isinstance(assuntos, list):
+            continue
+        cleaned = []
+        seen = set()
+        for assunto in assuntos:
+            assunto_txt = str(assunto or "").strip()
+            if not assunto_txt or assunto_txt in seen:
+                continue
+            seen.add(assunto_txt)
+            cleaned.append(assunto_txt)
+        out[materia_txt] = cleaned
+    return out
+
+
+def parse_missing_content(raw: str) -> dict:
+    raw = str(raw or "").strip()
+    if not raw:
+        return {"title": "", "items": [], "entries": []}
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {"title": "", "items": [], "entries": []}
+    if not isinstance(data, dict):
+        return {"title": "", "items": [], "entries": []}
+    title = str(data.get("title") or "").strip()
+    items_raw = data.get("items") or []
+    items: list[str] = []
+    if isinstance(items_raw, list):
+        for item in items_raw:
+            txt = str(item or "").strip()
+            if txt:
+                items.append(txt)
+    entries_raw = data.get("entries") or []
+    entries: list[dict[str, object]] = []
+    if isinstance(entries_raw, list):
+        for item in entries_raw:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            try:
+                count = int(item.get("count") or 0)
+            except Exception:
+                count = 0
+            entries.append({"name": name, "count": max(0, count)})
+    return {"title": title, "items": items, "entries": entries}
+
+
+def build_subject_choices(subject_map: dict[str, list[str]], explicit_options: list[str] | None = None) -> list[dict[str, str]]:
+    seen_pairs: set[tuple[str, str]] = set()
+    assunto_counts: dict[str, int] = {}
+    rows: list[tuple[str, str]] = []
+    for materia, assuntos in (subject_map or {}).items():
+        materia_txt = str(materia or "").strip()
+        for assunto in (assuntos or []):
+            assunto_txt = str(assunto or "").strip()
+            if not materia_txt or not assunto_txt:
+                continue
+            pair = (materia_txt, assunto_txt)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            rows.append(pair)
+            assunto_counts[assunto_txt] = assunto_counts.get(assunto_txt, 0) + 1
+    for assunto in explicit_options or []:
+        assunto_txt = str(assunto or "").strip()
+        if not assunto_txt:
+            continue
+        rows.append(("", assunto_txt))
+        assunto_counts[assunto_txt] = assunto_counts.get(assunto_txt, 0) + 1
+
+    choices: list[dict[str, str]] = []
+    for materia_txt, assunto_txt in rows:
+        label = assunto_txt
+        if materia_txt and assunto_counts.get(assunto_txt, 0) > 1:
+            label = f"{assunto_txt} [{materia_txt}]"
+        choices.append({"label": label, "assunto": assunto_txt, "materia": materia_txt})
+    return choices
+
+# =============== UTILS (iguais, com pequenas adições) ===============
+def clean(s: str) -> str:
+    if not s: return ""
+    return " ".join(s.replace("\xa0", " ").split())
+
+def get_text_or_none(root, selector: str):
+    try:
+        el = root.query_selector(selector)
+        if el:
+            return clean(el.inner_text())
+    except Exception:
+        pass
+    return None
+
+def normalize_gabarito_text(g):
+    if not g: return ""
+    normalized = clean(g).strip().lower()
+    if "certo" in normalized and "errado" not in normalized:
+        return "CERTO"
+    if "errado" in normalized and "certo" not in normalized:
+        return "ERRADO"
+    m = re.search(r"\b([A-E])\b", g, flags=re.I)
+    if m: return m.group(1).upper()
+    g = g.strip().upper()
+    for ch in "ABCDE":
+        if ch in g: return ch
+    return ""
+
+
+def normalize_gabarito_text_multiple_choice(g):
+    if not g:
+        return ""
+    m = re.search(r"resposta\s*:\s*([A-E])\b", g, flags=re.I)
+    if not m:
+        m = re.search(r"gabarito\s+oficial\s+da\s+banca\s*:\s*([A-E])\b", g, flags=re.I)
+    if m:
+        return m.group(1).upper()
+    normalized = clean(g).strip().lower()
+    if "parab" in normalized and "acertou" in normalized:
+        return "A"
+    return ""
+
+
+def _card_feedback_text(card) -> str:
+    try:
+        return clean(card.inner_text())
+    except Exception:
+        return ""
+
+
+def extract_feedback_gabarito(card, modalidade: str) -> str:
+    text = _card_feedback_text(card)
+    if not text:
+        return ""
+    normalized = text.lower()
+
+    explicit = re.search(r"resposta\s*:\s*([a-e])\b", normalized, flags=re.I)
+    if not explicit and modalidade == MODALIDADE_MULTIPLA_ESCOLHA:
+        explicit = re.search(r"gabarito\s+oficial\s+da\s+banca\s*:\s*([a-e])\b", normalized, flags=re.I)
+    if explicit:
+        return explicit.group(1).upper()
+
+    explicit_tf = re.search(r"resposta\s*:\s*(certo|errado)\b", normalized, flags=re.I)
+    if explicit_tf:
+        return explicit_tf.group(1).upper()
+
+    if modalidade == MODALIDADE_MULTIPLA_ESCOLHA:
+        if "resposta:" in normalized:
+            return ""
+        if "errou" in normalized:
+            return ""
+        if "acertou" in normalized:
+            return "A"
+
+    # Em CERTO/ERRADO, clicar na alternativa A significa testar "Certo".
+    if modalidade == MODALIDADE_CERTO_ERRADO:
+        if "acertou" in normalized:
+            return "CERTO"
+        if "errou" in normalized:
+            return "ERRADO"
+
+    return ""
+
+
+def capture_multiple_choice_gabarito(card) -> str:
+    gabarito_raw = ""
+    try:
+        nodeA = card.query_selector(SELECTORS["altA_click"])
+        if nodeA:
+            nodeA.scroll_into_view_if_needed()
+            nodeA.click()
+        btn = card.query_selector(SELECTORS["btn_responder"])
+        if btn:
+            btn.scroll_into_view_if_needed()
+            btn.click()
+            try:
+                card.wait_for_selector(SELECTORS["gabarito_after_click"], timeout=1000)
+            except PWTimeoutError:
+                pass
+        gabarito_raw = get_text_or_none(card, SELECTORS["gabarito_after_click"]) or ""
+    except Exception:
+        pass
+    gabarito = normalize_gabarito_text_multiple_choice(gabarito_raw)
+    if gabarito:
+        return gabarito
+    return extract_feedback_gabarito(card, MODALIDADE_MULTIPLA_ESCOLHA)
+
+
+def capture_true_false_gabarito(card) -> str:
+    gabarito_raw = ""
+    try:
+        nodeA = card.query_selector(SELECTORS["altA_click"])
+        if nodeA:
+            nodeA.scroll_into_view_if_needed()
+            nodeA.click()
+        btn = card.query_selector(SELECTORS["btn_responder"])
+        if btn:
+            btn.scroll_into_view_if_needed()
+            btn.click()
+            try:
+                card.wait_for_selector(SELECTORS["gabarito_after_click"], timeout=1800)
+            except PWTimeoutError:
+                pass
+        deadline = time.time() + 1.8
+        while time.time() < deadline:
+            gabarito_raw = get_text_or_none(card, SELECTORS["gabarito_after_click"]) or ""
+            if gabarito_raw.strip():
+                break
+            time.sleep(0.08)
+    except Exception:
+        pass
+    gabarito = normalize_gabarito_text(gabarito_raw)
+    if gabarito:
+        return gabarito
+    return extract_feedback_gabarito(card, MODALIDADE_CERTO_ERRADO)
+
+
+def normalize_alternative_text(value: str) -> str:
+    text = clean(value or "")
+    text = re.sub(r"^[A-E](?:[\.\-\)]|\s)\s*", "", text, flags=re.I)
+    return clean(text)
+
+
+def detect_question_modality(alt_texts: list[str]) -> str:
+    normalized = [normalize_alternative_text(text).lower() for text in (alt_texts or [])[:5]]
+    first = normalized[0] if len(normalized) > 0 else ""
+    second = normalized[1] if len(normalized) > 1 else ""
+    remaining = normalized[2:] if len(normalized) > 2 else []
+    if first == "certo" and second == "errado" and not any(item for item in remaining):
+        return MODALIDADE_CERTO_ERRADO
+    return MODALIDADE_MULTIPLA_ESCOLHA
+
+
+def ensure_dir(p: Path): p.mkdir(parents=True, exist_ok=True)
+
+def guess_ext_from_url(url: str) -> str:
+    try:
+        path = urlparse(url).path
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".png",".jpg",".jpeg",".gif",".webp",".svg"): return ext
+    except Exception: pass
+    return ".png"
+
+def save_binary(context, url: str, dest: Path) -> bool:
+    try:
+        resp = context.request.get(url, timeout=25000)
+        if resp.ok:
+            with open(dest, "wb") as f:
+                f.write(resp.body())
+            return True
+    except Exception:
+        pass
+    return False
+
+def save_json_atomic(path: Path, data):
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    tmp_path.replace(path)
+
+def load_partial_capture(path: Path):
+    if not path.exists():
+        return [], set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            dados = json.load(f)
+        if not isinstance(dados, list):
+            raise ValueError("JSON parcial invalido.")
+        vistos = {str(item.get("QID")).strip() for item in dados if str(item.get("QID") or "").strip()}
+        return dados, vistos
+    except Exception:
+        return [], set()
+
+def persist_partial_capture(path: Path, dados):
+    save_json_atomic(path, dados)
+
+def remove_file_silent(path: Path):
+    try:
+        if path.exists():
+            path.unlink()
+    except Exception:
+        pass
+
+def find_img_by_src(root, target_src: str):
+    if not root or not target_src:
+        return None
+    try:
+        for img_el in root.query_selector_all("img"):
+            try:
+                if (img_el.get_attribute("src") or "") == target_src:
+                    return img_el
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return None
+
+def get_foreground_pid():
+    if os.name != "nt":
+        return None
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value or 0) or None
+    except Exception:
+        return None
+
+def get_automation_browser_pids():
+    if os.name != "nt":
+        return set()
+    try:
+        profile = AUTOMATION_USER_DATA_DIR.resolve().as_posix().replace("'", "''")
+        cmd = (
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { $_.Name -match '^(brave|chrome)(\\.exe)?$' -and "
+            "$_.CommandLine -like '*--remote-debugging-port=*' -and "
+            f"$_.CommandLine -like '*--user-data-dir={profile}*' }} | "
+            "Select-Object -ExpandProperty ProcessId"
+        )
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", cmd],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        return {int(line.strip()) for line in out.splitlines() if line.strip().isdigit()}
+    except Exception:
+        return set()
+
+def serialize_node_with_markers(root_el):
+    return root_el.evaluate(r"""
+    (root) => {
+      const norm = (s) => (s || '').replace(/[\s\u00A0]+/g, ' ');
+      let clean = ''; const positions = []; const imagesMeta = [];
+      const occurrenceMap = new Map();
+      function appendText(t){ t = norm(t); if(!t) return; if(clean && !/\s$/.test(clean)) clean+=' '; clean += t.replace(/^ +/,''); }
+      function shortHash(text){
+        const s = String(text || '');
+        let hash = 2166136261;
+        for (let i = 0; i < s.length; i++) {
+          hash ^= s.charCodeAt(i);
+          hash = Math.imul(hash, 16777619);
+        }
+        return (hash >>> 0).toString(16).slice(0, 8);
+      }
+      function placeholderFor(img){
+        const alt = img.getAttribute('alt') || '';
+        const src = img.getAttribute('src') || '';
+        const w = img.naturalWidth || img.width || parseInt(img.getAttribute('width')) || null;
+        const h = img.naturalHeight || img.height || parseInt(img.getAttribute('height')) || null;
+        let base = null;
+        if (/\.(png|jpe?g|gif|webp|svg)(\?|$)/i.test(alt)) base = alt;
+        if (!base){
+          let name = (src.split('/').pop() || '').split('?')[0] || 'IMG';
+          let dims = (w && h) ? ` (${w}x${h})` : '';
+          let fingerprint = shortHash(src || alt || name);
+          base = name + '__' + fingerprint + dims;
+        }
+        const count = (occurrenceMap.get(base) || 0) + 1;
+        occurrenceMap.set(base, count);
+        const dimsMatch = /\s\(\d+x\d+\)$/.exec(base);
+        const dims = dimsMatch ? dimsMatch[0] : '';
+        const stem = dims ? base.slice(0, -dims.length) : base;
+        const ph = stem + '__occ' + count + dims;
+        return {placeholder: ph, src, alt, width: w, height: h};
+      }
+      function walk(n){
+        if (n.nodeType===Node.TEXT_NODE){ appendText(n.textContent); return; }
+        if (n.nodeType!==Node.ELEMENT_NODE) return;
+        const tag = n.tagName.toLowerCase();
+        if (tag==='img'){ const {placeholder,src,alt,width,height}=placeholderFor(n);
+          positions.push({index:clean.length, placeholder, src, alt, width, height});
+          imagesMeta.push({src,alt,placeholder,width,height}); return; }
+        if (tag==='br'){ appendText(' '); return; }
+        for (const c of n.childNodes) walk(c);
+      }
+      for (const c of root.childNodes) walk(c);
+      positions.sort((a,b)=>a.index-b.index);
+      let out='', last=0;
+      for (const pos of positions){
+        out += clean.slice(last,pos.index); out = out.replace(/\s+$/,'');
+        out += (out?' ':'') + pos.placeholder + ' '; last = pos.index;
+      }
+      out += clean.slice(last);
+      out = out.replace(/[ \t\u00A0]+/g,' ').replace(/^\s+|\s+$/g,'');
+      return { text: out, images: imagesMeta };
+    }""")
+
+# [NOVO] Extrator de HTML saneado com placeholders (mesma lógica de placeholder)
+def extract_html_with_placeholders(root_el):
+    try:
+        res = root_el.evaluate(r"""
+        (root) => {
+          function normText(s){ return (s||'').replace(/\u00A0/g,' '); }
+          const occurrenceMap = new Map();
+          function shortHash(text){
+            const s = String(text || '');
+            let hash = 2166136261;
+            for (let i = 0; i < s.length; i++) {
+              hash ^= s.charCodeAt(i);
+              hash = Math.imul(hash, 16777619);
+            }
+            return (hash >>> 0).toString(16).slice(0, 8);
+          }
+          function placeholderFor(img){
+            const alt=img.getAttribute('alt')||'';
+            const src=img.getAttribute('src')||'';
+            const w=img.naturalWidth||img.width||parseInt(img.getAttribute('width'))||null;
+            const h=img.naturalHeight||img.height||parseInt(img.getAttribute('height'))||null;
+            let base=null;
+            if (/\.(png|jpe?g|gif|webp|svg)(\?|$)/i.test(alt)) base = alt;
+            if (!base){
+              let name=(src.split('/').pop()||'').split('?')[0]||'IMG';
+              let dims=(w&&h)?` (${w}x${h})`:''; 
+              let fingerprint = shortHash(src || alt || name);
+              base = name + '__' + fingerprint + dims;
+            }
+            const count = (occurrenceMap.get(base) || 0) + 1;
+            occurrenceMap.set(base, count);
+            const dimsMatch = /\s\(\d+x\d+\)$/.exec(base);
+            const dims = dimsMatch ? dimsMatch[0] : '';
+            const stem = dims ? base.slice(0, -dims.length) : base;
+            return stem + '__occ' + count + dims;
+          }
+
+          // Mantemos 'i' na lista por compatibilidade, mas nunca emitiremos <i>.
+          const ALLOWED = new Set(['b','i','u','sup','sub','br','p']);
+
+          function wrapInline(inner, {bold, underline}){
+            // Italic foi removido de propósito.
+            if (underline) inner = '<u>'+inner+'</u>';
+            if (bold)      inner = '<b>'+inner+'</b>';
+            return inner;
+          }
+
+          function toHTML(n){
+            if (n.nodeType===Node.TEXT_NODE) return normText(n.textContent);
+            if (n.nodeType!==Node.ELEMENT_NODE) return '';
+            const tag=n.tagName.toLowerCase();
+
+            if (tag==='img'){
+              const ph = placeholderFor(n);
+              return ph ? ph : '';
+            }
+            if (tag==='br') return '<br>';
+
+            let inner = '';
+            for (const c of n.childNodes) inner += toHTML(c);
+
+            if (tag==='strong') return '<b>'+inner+'</b>';
+            // >>> IGNORAR ITÁLICO <<<
+            if (tag==='em' || tag==='i') return inner;
+
+            if (tag==='span'){
+              const st=(n.getAttribute('style')||'').toLowerCase();
+              const underline = /text-decoration(?:-line)?\s*:\s*underline\b/.test(st);
+              // Bold reconhece 'bold' e pesos 600-900
+              const bold      = /font-weight\s*:\s*(bold|[6-9]00)\b/.test(st);
+              // Italic é propositalmente ignorado (mesmo que exista no style)
+              if (underline || bold){
+                return wrapInline(inner, {bold, underline});
+              }
+              return inner;
+            }
+
+            if (ALLOWED.has(tag)) return '<'+tag+'>'+inner+'</'+tag+'>';
+            if (tag==='div')      return '<p>'+inner+'</p>';
+            return inner;
+          }
+
+          let html = '';
+          for (const c of root.childNodes) html += toHTML(c);
+          html = html.replace(/<p>\s*<\/p>/g,'');
+          return {html};
+        }""")
+        return (res or {}).get("html") or ""
+    except Exception:
+        return ""
+
+
+def reset_zoom(page):
+    try:
+        page.keyboard.down("Control"); page.keyboard.press("0"); page.keyboard.up("Control")
+    except Exception: pass
+
+def enforce_100_percent_css(page):
+    try:
+        page.add_style_tag(content="html, body { zoom: 1 !important; }")
+    except Exception: pass
+
+def normalize_view(page): reset_zoom(page); enforce_100_percent_css(page)
+
+def marcar_cards_com_qid(page):
+    page.evaluate(r"""
+      () => {
+        const cards = Array.from(document.querySelectorAll('.js-question-item'));
+        cards.forEach((el, i) => el.setAttribute('data-qid', i));
+      }
+    """)
+
+# ======== SELEÇÃO (borda verde; bloqueio por QID; DUPLICADOS com BLUR) ========
+SELECAO_JS = r"""
+(() => {
+  const SEL_CARD = '.js-question-item';
+
+  // CSS + helpers para blur em duplicadas
+  if (!document.getElementById('qc-dup-style')) {
+    const st = document.createElement('style');
+    st.id = 'qc-dup-style';
+    st.textContent = `
+      .qc-dup-wrap { position: relative; }
+      .qc-dup-blur { filter: blur(1.5px) saturate(0) brightness(0.5); transition: filter .15s ease; }
+    `;
+    document.head.appendChild(st);
+  }
+  function applyBlockedStyle(card) {
+    card.classList.add('qc-dup-wrap', 'qc-dup-blur');
+    card.title = 'Já captada (QID)';
+  }
+  function clearBlockedStyle(card) {
+    card.classList.remove('qc-dup-wrap', 'qc-dup-blur');
+    card.style.outline = '';
+    card.style.opacity = '';
+    card.removeAttribute('title');
+  }
+
+  try {
+    if (window.__QC_obs2__) window.__QC_obs2__.disconnect();
+    document.querySelectorAll('.qc-checkbox').forEach(x=>x.remove());
+    Array.from(document.querySelectorAll(SEL_CARD)).forEach(c=> clearBlockedStyle(c));
+  } catch(e){}
+
+  const marcados = new Set();
+
+  function qidFor(card){
+    let qid = card.getAttribute('data-qid');
+    if (qid == null || qid === '') {
+      qid = Array.from(document.querySelectorAll(SEL_CARD)).indexOf(card);
+      card.setAttribute('data-qid', qid);
+    }
+    return qid;
+  }
+
+  // [NOVO QID] extrai o QID visível no cabeçalho (ex.: "Q3577348")
+  function qidFromCard(card){
+    const el = card.querySelector('.q-question-header .q-id a');
+    if (el) {
+      const t = (el.innerText || '').trim();
+      if (t) return t;
+    }
+    return null;
+  }
+
+  function prepararCard(card){
+    if (!card || card.__qc_ready2__) return;
+    card.__qc_ready2__ = true;
+    const qid = qidFor(card);
+    card.style.position = card.style.position || 'relative';
+
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.className = 'qc-checkbox';
+    Object.assign(chk.style, {
+      position: 'absolute', top: '8px', left: '8px', transform: 'scale(1.3)',
+      zIndex: 10, cursor: 'pointer', background: 'white'
+    });
+    card.prepend(chk);
+
+    // bloquear se já visto (aplica apenas blur)
+    try {
+      const realId = qidFromCard(card);
+      const dup = realId && window.__QC_vistos_qid && window.__QC_vistos_qid.has && window.__QC_vistos_qid.has(String(realId));
+      if (dup) {
+        chk.disabled = true;
+        chk.checked = false;
+        applyBlockedStyle(card);
+      }
+    } catch (e) {}
+
+    card.addEventListener('click', (ev) => {
+      const path = ev.composedPath && ev.composedPath();
+      if (path && path.includes(chk)) return;
+      if (chk.disabled) return; // não permite selecionar duplicado
+      chk.checked = !chk.checked;
+      chk.dispatchEvent(new Event('change', {bubbles:true}));
+    });
+
+    chk.addEventListener('change', () => {
+      if (chk.checked) { marcados.add(qid); card.style.outline = '5px solid #22c55e'; }  // verde ao selecionar
+      else { marcados.delete(qid); card.style.outline = ''; }
+      if (window.pyUpdateSelectionCount) window.pyUpdateSelectionCount(marcados.size);
+    });
+  }
+
+  Array.from(document.querySelectorAll(SEL_CARD)).forEach(prepararCard);
+  const obs = new MutationObserver(() => {
+    Array.from(document.querySelectorAll(SEL_CARD)).forEach(prepararCard);
+  });
+  obs.observe(document.body, {childList:true, subtree:true});
+  window.__QC_obs2__ = obs;
+
+  window.__QC_getSelecionados = () => Array.from(marcados).map(x=>parseInt(x,10)).filter(Number.isFinite).sort((a,b)=>a-b);
+  window.__QC_limparSelecao = () => {
+    document.querySelectorAll('.qc-checkbox').forEach(chk => {
+      chk.checked = false; chk.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    marcados.clear();
+    if (window.pyUpdateSelectionCount) window.pyUpdateSelectionCount(0);
+  };
+
+  // reprocessar duplicados quando Python atualizar o set
+  window.__QC_markDuplicatesByQID = () => {
+    document.querySelectorAll(SEL_CARD).forEach(card => {
+      const chk = card.querySelector('.qc-checkbox');
+      if (!chk) return;
+      const realId = qidFromCard(card);
+      const dup = realId && window.__QC_vistos_qid && window.__QC_vistos_qid.has && window.__QC_vistos_qid.has(String(realId));
+      if (dup) {
+        chk.disabled = true;
+        chk.checked = false;
+        applyBlockedStyle(card);   // apenas blur
+      } else {
+        clearBlockedStyle(card);
+      }
+    });
+    const n = document.querySelectorAll('.qc-checkbox:checked').length;
+    if (window.pyUpdateSelectionCount) window.pyUpdateSelectionCount(n);
+  };
+})();
+"""
+
+def obter_indices_selecionados(page):
+    try:
+        return page.evaluate("() => (window.__QC_getSelecionados && window.__QC_getSelecionados()) || []") or []
+    except Exception:
+        return []
+
+# =============== DETECÇÃO DE NAVEGADOR E ABERTURA ===============
+def _port_is_up(host: str, port: int, timeout: float = 0.3) -> bool:
+    try:
+        s = socket.create_connection((host, port), timeout=timeout)
+        s.close()
+        return True
+    except Exception:
+        return False
+
+def _cdp_endpoint_ready(host: str, port: int, timeout: float = 1.0) -> bool:
+    try:
+        with urlopen(f"http://{host}:{port}/json/version", timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+def _common_paths(exe_name: str):
+    # Windows comuns
+    pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+    pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        Path(pf) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+        Path(pf86) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+        Path(local) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+        Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(pf86) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(local) / "Google" / "Chrome" / "Application" / "chrome.exe",
+    ]
+    # Linux/mac (melhor esforço)
+    candidates += [
+        Path(shutil.which("brave") or "") if shutil.which("brave") else Path(),
+        Path(shutil.which("brave-browser") or "") if shutil.which("brave-browser") else Path(),
+        Path(shutil.which("google-chrome") or "") if shutil.which("google-chrome") else Path(),
+        Path(shutil.which("chrome") or "") if shutil.which("chrome") else Path(),
+        Path(shutil.which(exe_name) or "") if shutil.which(exe_name) else Path(),
+    ]
+    return [p for p in candidates if str(p)]
+
+def _find_browser_exe(prefer: str = "brave"):
+    prefer = prefer.lower()
+    names = ["brave", "chrome"] if prefer == "brave" else ["chrome", "brave"]
+    # tenta PATH
+    for nm in names:
+        for alias in (nm, f"{nm}.exe"):
+            found = shutil.which(alias)
+            if found and Path(found).is_file():
+                return Path(found), nm
+    # tenta locais comuns
+    for nm in names:
+        for p in _common_paths(nm):
+            if p.name.lower().startswith(nm) and p.is_file():
+                return p, nm
+    return None, None
+
+def start_external_browser_for_cdp(exe_path: Path, port: int):
+    """Abre um navegador (Brave/Chrome) isolado com CDP ativo e user-data-dir dedicado."""
+    ensure_dir(AUTOMATION_USER_DATA_DIR)
+
+    # Porta já está de pé?
+    if _cdp_endpoint_ready(DEVTOOLS_HOST, port):
+        return
+    if _port_is_up(DEVTOOLS_HOST, port):
+        raise RuntimeError(f"A porta {port} ja esta em uso, mas nao respondeu como CDP valido.")
+
+    # Lançar com user-data-dir dedicado
+    cmd = [
+        str(exe_path),
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={AUTOMATION_USER_DATA_DIR.as_posix()}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--start-maximized",
+    ]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+
+    # Aguardar a porta subir
+    deadline = time.time() + 20.0
+    while time.time() < deadline:
+        if _cdp_endpoint_ready(DEVTOOLS_HOST, port, timeout=0.5):
+            return
+        time.sleep(0.25)
+    raise RuntimeError(f"Navegador com CDP não subiu na porta {port} em {DEVTOOLS_HOST}.")
+
+def get_browser_context_page(p):
+    """
+    Tenta (1) Brave; (2) Chrome - ambos via CDP e perfil dedicado; (3) fallback Chromium do Playwright (perfil dedicado).
+    Retorna: (browser_or_none, context, page, reused_existing)
+    """
+    if _cdp_endpoint_ready(DEVTOOLS_HOST, DEVTOOLS_PORT):
+        browser = p.chromium.connect_over_cdp(DEVTOOLS_URL)
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+        page = context.pages[0] if context.pages else context.new_page()
+        return browser, context, page, True
+
+    exe, which = _find_browser_exe(prefer="brave")
+    if exe:
+        try:
+            start_external_browser_for_cdp(exe, DEVTOOLS_PORT)
+            browser = p.chromium.connect_over_cdp(DEVTOOLS_URL)
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = context.pages[0] if context.pages else context.new_page()
+            return browser, context, page, False
+        except Exception:
+            pass
+
+    # tenta Chrome explicitamente se não achou Brave
+    exe, which = _find_browser_exe(prefer="chrome")
+    if exe:
+        try:
+            start_external_browser_for_cdp(exe, DEVTOOLS_PORT)
+            browser = p.chromium.connect_over_cdp(DEVTOOLS_URL)
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = context.pages[0] if context.pages else context.new_page()
+            return browser, context, page, False
+        except Exception:
+            pass
+
+    fallback_port = _pick_free_port(9223, 9230)
+    fallback_url = f"http://{DEVTOOLS_HOST}:{fallback_port}"
+    for prefer in ("brave", "chrome"):
+        exe, which = _find_browser_exe(prefer=prefer)
+        if exe:
+            try:
+                start_external_browser_for_cdp(exe, fallback_port)
+                browser = p.chromium.connect_over_cdp(fallback_url)
+                context = browser.contexts[0] if browser.contexts else browser.new_context()
+                page = context.pages[0] if context.pages else context.new_page()
+                return browser, context, page, False
+            except Exception:
+                pass
+
+    # Fallback: Chromium do Playwright (perfil persistente)
+    ensure_dir(AUTOMATION_USER_DATA_DIR)
+    context = p.chromium.launch_persistent_context(
+        user_data_dir=AUTOMATION_USER_DATA_DIR.as_posix(),
+        headless=False,
+        args=["--start-maximized"],
+    )
+    page = context.pages[0] if context.pages else context.new_page()
+    return None, context, page, False
+
+# ========= GUI (sem barra de título + ALÇA) =========
+class Painel:
+    def __init__(
+        self,
+        materia_default="",
+        assunto_default="",
+        nivel_default="",
+        modalidade_default="",
+        assunto_options=None,
+        assunto_options_by_materia=None,
+        missing_content=None,
+        session_only=False,
+    ):
+        self.actions = queue.Queue()
+        self.session_only = bool(session_only)
+        self.root = tk.Tk()
+        self.root.title("")
+        self.root.overrideredirect(True)     # remove barra superior
+        self.root.attributes("-topmost", False)
+        self.root.resizable(False, False)
+        self._topmost_state = False
+
+        frm = ttk.Frame(self.root, padding=8)
+        frm.grid(row=0, column=0, sticky="nsew")
+
+# ---- ALÇA DE ARRASTAR (grip) ----
+        grip = ttk.Frame(frm, height=10)
+        grip.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0,6))
+        grip.columnconfigure(1, weight=1)
+        grip.configure(cursor="fleur")
+        self.btn_sair = ttk.Button(grip, text="X", width=3, command=lambda: self.actions.put("sair"))
+        self.btn_sair.grid(row=0, column=2, sticky="e")
+        self._missing_content = dict(missing_content or {})
+        self._missing_tip = None
+        self._missing_tip_label = None
+        self.btn_missing = ttk.Button(grip, text="!", width=3)
+        self.btn_missing.grid(row=0, column=0, sticky="w", padx=(0, 4))
+        self.btn_missing.bind("<Enter>", self._show_missing_tooltip)
+        self.btn_missing.bind("<Leave>", self._hide_missing_tooltip)
+        if not (
+            self._missing_content.get("title")
+            or self._missing_content.get("items")
+            or self._missing_content.get("entries")
+        ):
+            self.btn_missing.grid_remove()
+        self._drag_origin = (0, 0)
+        self._win_origin = (0, 0)
+        def start_move(e):
+            self._drag_origin = (e.x_root, e.y_root)
+            self._win_origin = (self.root.winfo_x(), self.root.winfo_y())
+        def do_move(e):
+            dx = e.x_root - self._drag_origin[0]
+            dy = e.y_root - self._drag_origin[1]
+            self.root.geometry(f"+{self._win_origin[0]+dx}+{self._win_origin[1]+dy}")
+        grip.bind("<ButtonPress-1>", start_move)
+        grip.bind("<B1-Motion>", do_move)
+
+# ---- Botões ----
+        self.btn_filtrar = ttk.Button(frm, text="Selecionar", command=lambda: self.actions.put("filtrar_ok"))
+        self.btn_captar   = ttk.Button(frm, text="Captar",   command=lambda: self.actions.put("captar"))
+        self.btn_finalizar = ttk.Button(frm, text="Concluido", command=lambda: self.actions.put("concluido"))
+        self.btn_filtrar.grid(row=1, column=0, padx=4, pady=4, sticky="ew")
+        self.btn_captar.grid(row=1, column=1, padx=4, pady=4, sticky="ew")
+        self.btn_finalizar.grid(row=1, column=2, padx=4, pady=4, sticky="ew")
+
+        ttk.Separator(frm, orient="horizontal").grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6,2))
+
+        self.selected_count = 0
+        self.lbl_assunto = ttk.Label(frm, text="Assunto")
+        self.lbl_assunto.grid(row=3, column=0, columnspan=3, sticky="w")
+        self.var_assunto = tk.StringVar(value=assunto_default or "")
+        self.var_materia = tk.StringVar(value=materia_default or "")
+        self._subject_choices = build_subject_choices(
+            {
+                str(k).strip(): [str(v).strip() for v in (vals or []) if str(v).strip()]
+                for k, vals in dict(assunto_options_by_materia or {}).items()
+                if str(k).strip()
+            },
+            [str(s).strip() for s in (assunto_options or []) if str(s).strip()],
+        )
+        self._subject_choice_by_label = {item["label"]: item for item in self._subject_choices}
+        self._confirmed_subject_label = ""
+        self.cmb_assunto = ttk.Combobox(frm, textvariable=self.var_assunto, values=[], state="readonly")
+        self.cmb_assunto.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+
+        self.lbl_nivel = ttk.Label(frm, text="Nivel")
+        self.lbl_nivel.grid(row=5, column=0, columnspan=3, sticky="w")
+        self.var_nivel = tk.StringVar(value=nivel_default or "")
+        level_values = list(DEFAULT_LEVELS)
+        if nivel_default and nivel_default not in level_values:
+            level_values.append(nivel_default)
+        self.cmb_nivel = ttk.Combobox(frm, textvariable=self.var_nivel, values=level_values, state="readonly")
+        self.cmb_nivel.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+        self.cmb_assunto.bind("<<ComboboxSelected>>", self._on_subject_selected)
+        self.cmb_nivel.bind("<<ComboboxSelected>>", lambda *_: self._refresh_capture_enabled())
+        self.var_modalidade = tk.StringVar(value=modalidade_default or "")
+
+        # Labels (fonte maior, sem alterar botões)
+        self.lbl_sel = ttk.Label(frm, text="Selecionadas nesta página: 0")
+        self.lbl_tot = ttk.Label(frm, text="Total captadas: 0")
+        self.lbl_sel.grid(row=7, column=0, columnspan=3, sticky="w")
+        self.lbl_tot.grid(row=8, column=0, columnspan=3, sticky="w")
+        self.lbl_status = ttk.Label(frm, text="", foreground="#9a0000")
+        self.lbl_status.grid(row=9, column=0, columnspan=3, sticky="w")
+
+        # fonte maior para contadores
+        try:
+            _base = tkfont.nametofont("TkDefaultFont").copy()
+            _base.configure(size=13)
+            self.lbl_sel.configure(font=_base)
+            self.lbl_tot.configure(font=_base)
+        except Exception:
+            pass
+        try:
+            self.root.after(60, self.position_bottom_right)
+        except Exception:
+            pass
+
+        # ---- separador abaixo dos contadores ----
+        ttk.Separator(frm, orient="horizontal").grid(
+            row=10, column=0, columnspan=3, sticky="ew", pady=(6,2)
+        )
+
+        # ---- texto da empresa ----
+        self.lbl_empresa = ttk.Label(frm, text="Beckm", anchor="e")
+        self.lbl_empresa.grid(row=11, column=0, columnspan=3, sticky="e")
+        try:
+            _small = tkfont.nametofont("TkDefaultFont").copy()
+            _small.configure(size=5)
+            self.lbl_empresa.configure(font=_small)
+        except Exception:
+            pass
+
+        for i in range(3):
+            frm.columnconfigure(i, weight=1)
+        self.position_bottom_right()
+
+        # posição inicial: canto inferior direito
+        try:
+            self.root.update_idletasks()
+            w = max(self.root.winfo_reqwidth(), self.root.winfo_width())
+            h = max(self.root.winfo_reqheight(), self.root.winfo_height())
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            x = max(0, sw - w - PANEL_MARGIN_X)
+            y = max(0, sh - h - PANEL_MARGIN_Y)
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            pass
+
+        # Captar começa desabilitado até ter seleção
+        try:
+            self.btn_captar.state(["disabled"])
+        except Exception:
+            pass
+        self._refresh_subject_options()
+        self._refresh_capture_enabled()
+        if self.session_only:
+            for widget in [
+                self.lbl_assunto,
+                self.cmb_assunto,
+                self.lbl_nivel,
+                self.cmb_nivel,
+            ]:
+                try:
+                    widget.grid_remove()
+                except Exception:
+                    pass
+
+    def _missing_tooltip_text(self) -> str:
+        title = str(self._missing_content.get("title") or "").strip()
+        items = [str(v).strip() for v in (self._missing_content.get("items") or []) if str(v).strip()]
+        entries = [dict(v) for v in (self._missing_content.get("entries") or []) if isinstance(v, dict)]
+        parts = []
+        if title:
+            parts.append(title)
+        if entries:
+            for entry in entries:
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    continue
+                try:
+                    count = int(entry.get("count") or 0)
+                except Exception:
+                    count = 0
+                parts.append(f"- {name}: {count}")
+        elif items:
+            parts.extend([f"- {item}" for item in items])
+        return "\n".join(parts).strip()
+
+    def _show_missing_tooltip(self, _event=None):
+        text = self._missing_tooltip_text()
+        if not text or self._missing_tip is not None:
+            return
+        try:
+            tip = tk.Toplevel(self.root)
+            tip.wm_overrideredirect(True)
+            tip.attributes("-topmost", True)
+            tip.configure(background="#cbd5e1")
+            label = tk.Label(
+                tip,
+                text=text,
+                justify="left",
+                background="#f8fafc",
+                foreground="#111827",
+                relief="solid",
+                borderwidth=1,
+                highlightthickness=0,
+                padx=8,
+                pady=6,
+            )
+            label.pack()
+            tip.update_idletasks()
+            screen_w = self.root.winfo_screenwidth()
+            screen_h = self.root.winfo_screenheight()
+            tip_w = tip.winfo_width()
+            tip_h = tip.winfo_height()
+            btn_x = self.btn_missing.winfo_rootx()
+            btn_y = self.btn_missing.winfo_rooty()
+            btn_w = self.btn_missing.winfo_width()
+            btn_h = self.btn_missing.winfo_height()
+
+            x = btn_x + btn_w + 8
+            y = btn_y + btn_h + 4
+            if x + tip_w > screen_w - 8:
+                x = max(8, btn_x - tip_w - 8)
+            if y + tip_h > screen_h - 8:
+                y = max(8, btn_y - tip_h - 8)
+            tip.geometry(f"+{x}+{y}")
+            self._missing_tip = tip
+            self._missing_tip_label = label
+        except Exception:
+            self._hide_missing_tooltip()
+
+    def _hide_missing_tooltip(self, _event=None):
+        try:
+            if self._missing_tip is not None:
+                self._missing_tip.destroy()
+        except Exception:
+            pass
+        self._missing_tip = None
+        self._missing_tip_label = None
+
+    def mark_subject_as_captured(self, assunto: str, captured_count: int = 1):
+        assunto_txt = str(assunto or "").strip()
+        if not assunto_txt:
+            return
+        try:
+            increment = max(1, int(captured_count or 0))
+        except Exception:
+            increment = 1
+        entries = [dict(v) for v in (self._missing_content.get("entries") or []) if isinstance(v, dict)]
+        updated_entries = False
+        if entries:
+            for entry in entries:
+                name = str(entry.get("name") or "").strip()
+                if name != assunto_txt:
+                    continue
+                try:
+                    current = int(entry.get("count") or 0)
+                except Exception:
+                    current = 0
+                entry["count"] = current + increment
+                updated_entries = True
+                break
+            if not updated_entries:
+                entries.append({"name": assunto_txt, "count": increment})
+            entries.sort(key=lambda item: (int(item.get("count") or 0) > 0, str(item.get("name") or "").lower()))
+            self._missing_content["entries"] = entries
+        items = [str(v).strip() for v in (self._missing_content.get("items") or []) if str(v).strip()]
+        updated = [item for item in items if item != assunto_txt]
+        if len(updated) == len(items) and not updated_entries and not entries:
+            return
+        self._missing_content["items"] = updated
+        if not (str(self._missing_content.get("title") or "").strip() or updated or entries):
+            self._hide_missing_tooltip()
+            self.btn_missing.grid_remove()
+            return
+        if self._missing_tip is not None and self._missing_tip_label is not None:
+            text = self._missing_tooltip_text()
+            if text:
+                try:
+                    self._missing_tip_label.configure(text=text)
+                    self._missing_tip.update_idletasks()
+                except Exception:
+                    self._hide_missing_tooltip()
+            else:
+                self._hide_missing_tooltip()
+                self.btn_missing.grid_remove()
+
+    # habilitar/desabilitar botão Captar conforme a contagem
+    def update_selected(self, n: int):
+        self.selected_count = int(n or 0)
+        self.lbl_sel.config(text=f"Selecionadas nesta página: {n}")
+        self._refresh_capture_enabled()
+
+    def update_total(self, n: int):
+        self.lbl_tot.config(text=f"Total captadas: {n}")
+
+    def set_status(self, text: str, error: bool = False):
+        try:
+            self.lbl_status.configure(text=(text or ""), foreground=("#9a0000" if error else "#006400"))
+        except Exception:
+            pass
+
+    def show_block(self, text: str):
+        self.set_status(text, error=True)
+        try:
+            messagebox.showwarning("Captador", text, parent=self.root)
+        except Exception:
+            pass
+
+    def _refresh_subject_options(self):
+        labels = [item["label"] for item in self._subject_choices]
+        self.cmb_assunto.configure(values=labels)
+        current = self.var_assunto.get().strip()
+        if current not in labels:
+            self.var_assunto.set("")
+            current = ""
+        confirmed = str(self._confirmed_subject_label or "").strip()
+        if confirmed not in labels:
+            self._confirmed_subject_label = ""
+        if not self._confirmed_subject_label and current in self._subject_choice_by_label:
+            self._confirmed_subject_label = current
+        self._refresh_capture_enabled()
+
+    def _on_subject_selected(self, *_args):
+        current = (self.var_assunto.get() or "").strip()
+        if current in self._subject_choice_by_label:
+            self._confirmed_subject_label = current
+        try:
+            self.root.focus_set()
+        except Exception:
+            pass
+        self._refresh_capture_enabled()
+
+    def _refresh_capture_enabled(self):
+        try:
+            if self.session_only:
+                ready = self.selected_count > 0
+            else:
+                selected_label = str(self._confirmed_subject_label or "").strip()
+                selected = self._subject_choice_by_label.get(selected_label, {})
+                self.var_materia.set(str(selected.get("materia") or "").strip())
+                ready = (
+                    self.selected_count > 0
+                    and bool((self.var_materia.get() or "").strip())
+                    and bool(selected_label)
+                    and bool((self.var_nivel.get() or "").strip())
+                )
+            if ready:
+                self.btn_captar.state(["!disabled"])
+            else:
+                self.btn_captar.state(["disabled"])
+        except Exception:
+            pass
+
+    def get_metadata(self):
+        if self.session_only:
+            return {"materia": "", "assunto": "", "nivel": "", "modalidade": ""}
+        selected_label = str(self._confirmed_subject_label or "").strip()
+        selected = self._subject_choice_by_label.get(selected_label, {})
+        self.var_materia.set(str(selected.get("materia") or "").strip())
+        return {
+            "materia": (self.var_materia.get() or "").strip(),
+            "assunto": str(selected.get("assunto") or selected_label).strip(),
+            "nivel": (self.var_nivel.get() or "").strip(),
+            "modalidade": "AUTO",
+        }
+
+    def get_action_nonblocking(self):
+        try: return self.actions.get_nowait()
+        except queue.Empty: return None
+
+    def loop_once(self):
+        self.root.update_idletasks(); self.root.update()
+
+    def set_filtrar_enabled(self, enabled: bool):
+        if enabled:
+            self.btn_filtrar.state(["!disabled"])
+        else:
+            self.btn_filtrar.state(["disabled"])
+
+    def set_topmost(self, enabled: bool):
+        enabled = bool(enabled)
+        if enabled == self._topmost_state:
+            return
+        try:
+            self.root.attributes("-topmost", enabled)
+            self._topmost_state = enabled
+        except Exception:
+            pass
+
+    def position_bottom_right(self):
+        try:
+            self.root.update_idletasks()
+            w = max(self.root.winfo_reqwidth(), self.root.winfo_width())
+            h = max(self.root.winfo_reqheight(), self.root.winfo_height())
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            x = max(0, sw - w - PANEL_MARGIN_X)
+            y = max(0, sh - h - PANEL_MARGIN_Y)
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            pass
+
+# ========= helpers de página =========
+def page_signature(page):
+    """Assinatura leve da página de resultados para saber se mudou: (url, qtd_cards)."""
+    try:
+        url = page.url
+    except Exception:
+        url = ""
+    try:
+        count = page.evaluate("() => document.querySelectorAll('.js-question-item').length") or 0
+    except Exception:
+        count = 0
+    return (url, int(count))
+
+# ========= NOVO HELPER: revelar + capturar "Texto associado" =========
+def revelar_e_capturar_texto_associado(card, context, q_folder, total):
+    """
+    Procura e, se preciso, expande o 'Texto associado' e captura seu conteúdo + imagens.
+    Compatível com:
+      - .q-question-text--print-hide a.q-link
+      - .q-question-text a.q-link
+    Também faz fallback direto para o painel .collapse[id^='question-'][id$='-text'].
+    """
+    def _serialize_and_download(content_el):
+        texto_assoc_local = ""
+        assoc_imagem_paths_local = []
+        assoc_imagens_info_out_local = []
+        texto_assoc_html_local = ""
+
+        # Serializar texto + imagens
+        try:
+            res = serialize_node_with_markers(content_el)
+            texto_assoc_local = (res.get("text") or "").strip()
+            imagens_meta = res.get("images") or []
+        except Exception:
+            try:
+                texto_assoc_local = clean(content_el.inner_text() or "")
+                imagens_meta = []
+            except Exception:
+                imagens_meta = []
+                texto_assoc_local = ""
+
+        # HTML saneado
+        try:
+            texto_assoc_html_local = extract_html_with_placeholders(content_el) or ""
+        except Exception:
+            texto_assoc_html_local = ""
+
+        # Baixar imagens
+        ensure_dir(q_folder)
+        for j, info in enumerate(imagens_meta, start=1):
+            src = info.get("src") or ""
+            placeholder = (info.get("placeholder") or "").strip()
+            alt = info.get("alt") or ""
+            width = info.get("width"); height = info.get("height")
+            base_name = f"Questão {total+1} - Texto Associado" if j == 1 else f"Questão {total+1} - Texto Associado.{j}"
+            try:
+                ext = (os.path.splitext(placeholder.split(" ")[0])[1].lower()
+                       if placeholder and re.search(r"\.(png|jpe?g|gif|webp|svg)", placeholder, flags=re.I)
+                       else guess_ext_from_url(src))
+            except Exception:
+                ext = ".png"
+            dest = q_folder / (base_name + ext)
+            saved = False
+            if src.startswith("http"):
+                saved = save_binary(context, src, dest)
+            if not saved:
+                try:
+                    img_el = find_img_by_src(content_el, src)
+                    if img_el:
+                        #img_el.scroll_into_view_if_needed()
+                        img_el.screenshot(path=dest.as_posix())
+                        saved = True
+                except Exception:
+                    pass
+            if saved:
+                path_str = dest.resolve().as_posix()
+                assoc_imagem_paths_local.append(path_str)
+                assoc_imagens_info_out_local.append({
+                    "url": src,
+                    "alt": alt,
+                    "placeholder": placeholder,
+                    "width": width,
+                    "height": height,
+                    "path": path_str,
+                    "scope": "texto_associado"
+                })
+
+        return texto_assoc_local, assoc_imagem_paths_local, assoc_imagens_info_out_local, texto_assoc_html_local
+
+    # 1) Tentar achar o link em ambas as variantes + fallback genérico
+    link = None
+    try:
+        link = (card.query_selector(".q-question-text--print-hide a.q-link")
+                or card.query_selector(".q-question-text a.q-link")
+                or card.query_selector("a.q-link[data-toggle='collapse'][href^='#question-']"))
+    except Exception:
+        link = None
+
+    # 2) Se não achar o link, tentar capturar diretamente o painel já presente
+    if not link:
+        try:
+            content = card.query_selector("div.collapse[id^='question-'][id$='-text']")
+            if content:
+                return _serialize_and_download(content)
+        except Exception:
+            pass
+        return "", [], [], ""
+
+    # 3) Verificar expandido; se não, clicar e aguardar o painel surgir
+    expanded = False
+    try:
+        expanded = (link.get_attribute("aria-expanded") or "").lower() == "true"
+    except Exception:
+        expanded = False
+
+    target_sel = link.get_attribute("href") or ""
+    if not expanded:
+        try:
+            link.scroll_into_view_if_needed()
+        except Exception:
+            pass
+        clicked = False
+        for _ in range(2):
+            try:
+                link.click()
+                clicked = True
+                break
+            except Exception:
+                try:
+                    link.evaluate("el => el.click()")
+                    clicked = True
+                    break
+                except Exception:
+                    time.sleep(0.1)
+        # Aguarda o painel existir/ficar visível (se tivermos id destino)
+        if clicked and target_sel.startswith("#"):
+            try:
+                # existir
+                card.wait_for_selector(target_sel, timeout=1000)
+            except Exception:
+                pass
+            try:
+        # visível (se suportado)
+                card.wait_for_selector(target_sel, state="visible", timeout=500)
+            except Exception:
+                pass
+
+    # 4) Encontrar o container do texto associado
+    content = None
+    if target_sel.startswith("#"):
+        try:
+            content = card.query_selector(target_sel)
+        except Exception:
+            content = None
+    if not content:
+        try:
+            content = link.evaluate_handle("""
+                (root, link) => {
+                  const id = link.getAttribute('href');
+                  const panel = id ? document.querySelector(id) : null;
+                  if (panel) return panel;
+                  let el = link.nextElementSibling;
+                  while (el && !(el.classList && el.classList.contains('collapse'))) {
+                    el = el.nextElementSibling;
+                  }
+                  return el || null;
+                }
+            """, link).as_element()
+        except Exception:
+            content = None
+    if not content:
+        try:
+            content = card.query_selector("div.collapse[id^='question-'][id$='-text']")
+        except Exception:
+            content = None
+    if not content:
+        return "", [], [], ""
+
+    # 5) Serializar + baixar imagens + HTML
+    return _serialize_and_download(content)
+
+# [NOVO QID] helper: extrair QID visível do card
+def get_qid_from_card(card):
+    try:
+        el = card.query_selector(SELECTORS["qid"])
+        if el:
+            txt = (el.inner_text() or "").strip()
+            return txt  # ex.: "Q3577348"
+    except Exception:
+        pass
+    return None
+
+# [AJUSTE #5] Helper leve de retry para wait_for_selector (usado após "Selecionar")
+def wait_for_selector_retry(page, selector: str, timeout: int = 20000, retries: int = 2, delay: float = 0.6):
+    last_err = None
+    for _ in range(max(1, retries)):
+        try:
+            return page.wait_for_selector(selector, timeout=timeout)
+        except PWTimeoutError as e:
+            last_err = e
+            time.sleep(max(0.05, delay))
+    if last_err:
+        raise last_err
+
+# ========= Principal (CDP + perfil de automação ou fallback Chromium) =========
+def build_export_path():
+    downloads = Path(os.path.join(os.path.expanduser("~"), "Downloads"))
+    ensure_dir(downloads)
+    out_path = downloads / "questoes.json"
+    if out_path.exists():
+        i = 2
+        while True:
+            cand = downloads / f"questoes ({i}).json"
+            if not cand.exists():
+                return cand
+            i += 1
+    return out_path
+
+def detect_question_issues(registro):
+    issues = []
+    alternativas = [registro.get(f"Alternativa{letra}", "") for letra in "ABCDE"]
+    if not registro.get("Ano"):
+        issues.append("sem ano")
+    if not registro.get("Banca"):
+        issues.append("sem banca")
+    if not registro.get("Modalidade"):
+        issues.append("sem modalidade")
+    if not registro.get("Enunciado"):
+        issues.append("sem enunciado")
+    if sum(1 for alt in alternativas if clean(alt)) < 2:
+        issues.append("alternativas insuficientes")
+    if not registro.get("Gabarito"):
+        issues.append("sem gabarito")
+    return issues
+
+
+def has_blocking_question_issues(registro):
+    if not clean(registro.get("Enunciado", "")):
+        return True
+    modalidade = str(registro.get("Modalidade") or MODALIDADE_MULTIPLA_ESCOLHA).strip() or MODALIDADE_MULTIPLA_ESCOLHA
+    if modalidade == MODALIDADE_CERTO_ERRADO:
+        if not clean(registro.get("AlternativaA", "")):
+            return True
+        if not clean(registro.get("AlternativaB", "")):
+            return True
+    else:
+        alternativas = [clean(registro.get(f"Alternativa{letra}", "")) for letra in "ABCDE"]
+        if sum(1 for alt in alternativas if alt) < 2:
+            return True
+    if not clean(registro.get("Gabarito", "")):
+        return True
+    return False
+
+
+def append_issue(issues: list[str], message: str, exc: Exception | None = None):
+    text = str(message or "").strip()
+    if exc is not None:
+        text = f"{text}: {exc}"
+    if text:
+        issues.append(text)
+
+
+def persist_issue_report(issues: list[str], *, session_only: bool):
+    if not issues:
+        return None
+    try:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        suffix = "session" if session_only else "bank"
+        report_path = LOGS_DIR / f"captura-alertas-{suffix}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt"
+        with open(report_path, "w", encoding="utf-8") as f:
+            for item in issues:
+                f.write(str(item).strip() + "\n")
+        return report_path
+    except Exception:
+        return None
+
+def main():
+    print("Automação Qconcursos")
+
+    dados = []
+    vistos_qid = set()
+    total = 0
+    issues_detected = []
+    session_only = bool(getattr(ARGS, "session_only", False))
+    session_output = Path(ARGS.session_output).resolve() if str(getattr(ARGS, "session_output", "") or "").strip() else None
+    subject_map = parse_subject_map(ARGS.assuntos_map_json)
+    missing_content = parse_missing_content(getattr(ARGS, "missing_content_json", ""))
+    painel = Painel(
+        ARGS.materia,
+        ARGS.assunto,
+        ARGS.nivel,
+        ARGS.modalidade,
+        ARGS.assunto_option,
+        subject_map,
+        missing_content,
+        session_only=session_only,
+    )
+    vistos_qid_bank = load_complete_qids()
+    vistos_qid_blur = set(vistos_qid) | set(vistos_qid_bank)
+
+    with sync_playwright() as p:
+        # [AJUSTE #0] Detecta Brave/Chrome; se nenhum, usa Chromium do Playwright.
+        browser_or_none, context, page, reused_existing = get_browser_context_page(p)
+        context.set_default_timeout(4000)
+        context.set_default_navigation_timeout(8000)
+        automation_pids = get_automation_browser_pids()
+        last_pid_refresh = 0.0
+
+
+        # Atualiza contagem na UI e habilita/desabilita "Captar"
+        page.expose_function("pyUpdateSelectionCount", lambda n: painel.update_selected(int(n)))
+        try:
+            page.on("close", lambda *_: painel.actions.put("browser_closed"))
+        except Exception:
+            pass
+        try:
+            context.on("close", lambda *_: painel.actions.put("browser_closed"))
+        except Exception:
+            pass
+        try:
+            if browser_or_none:
+                browser_or_none.on("disconnected", lambda *_: painel.actions.put("browser_closed"))
+        except Exception:
+            pass
+
+        if reused_existing:
+            try:
+                page.reload(wait_until="domcontentloaded")
+            except Exception:
+                pass
+        else:
+            page.goto(HOME_URL, wait_until="domcontentloaded")
+        normalize_view(page)
+        try:
+            page.wait_for_selector(LOGIN_CHECK_SELECTOR, timeout=5000)
+            print("✅ Sessão ativa.")
+        except PWTimeoutError:
+            print("⚠️ Login não detectado neste perfil de automação (faça 1x e ficará salvo).")
+
+        ensure_dir(MEDIA_DIR)
+
+        running = True
+        selecao_pronta = False
+        last_poll = 0
+
+            # para bloquear/desbloquear o botão "Filtragem OK"
+        last_sig = page_signature(page)
+        painel.set_filtrar_enabled(True)
+
+        while running:
+            painel.loop_once()
+            act = painel.get_action_nonblocking()
+            now = time.time()
+            if now - last_pid_refresh > 1.0:
+                refreshed_pids = get_automation_browser_pids()
+                if refreshed_pids:
+                    automation_pids = refreshed_pids
+                last_pid_refresh = now
+            painel.set_topmost(get_foreground_pid() in automation_pids if automation_pids else False)
+
+            if act == "browser_closed":
+                print("ℹ️ A janela da automação foi fechada. Encerrando o app para evitar erros.")
+                running = False
+                break
+
+            # Detecta mudança de página/resultado para reabilitar o botão
+            current_sig = page_signature(page)
+            if selecao_pronta and current_sig != last_sig:
+                selecao_pronta = False
+                painel.set_filtrar_enabled(True)
+                painel.update_selected(0)
+                try:
+                    page.evaluate("() => window.__QC_limparSelecao && window.__QC_limparSelecao()")
+                except Exception:
+                    pass
+                last_sig = current_sig
+            else:
+                last_sig = current_sig
+
+            if selecao_pronta:
+                if now - last_poll > 0.2:
+                    try:
+                        n = page.evaluate("() => document.querySelectorAll('.qc-checkbox:checked').length")
+                        painel.update_selected(int(n))
+                    except Exception:
+                        pass
+                    last_poll = now
+
+            if act == "filtrar_ok":
+                painel.set_filtrar_enabled(False)
+                painel.set_status("")
+
+                try:
+                    # [AJUSTE #5] retry leve
+                    wait_for_selector_retry(page, SELECTORS["card"], timeout=8000, retries=2, delay=0.4)
+                except PWTimeoutError:
+                    print("⏳ Nenhum card encontrado; ajuste os filtros. Se isso persistir, o padrão do site pode ter mudado.")
+                    painel.show_block("Nenhuma questão encontrada na página atual. Ajuste os filtros do site e tente novamente.")
+                    selecao_pronta = False
+                    painel.set_filtrar_enabled(True)
+                    continue
+
+                normalize_view(page)
+                try:
+                    page.evaluate("() => { try { delete window.__QC_MODO_SELECAO2__; } catch(e){} }")
+                except Exception:
+                    pass
+                marcar_cards_com_qid(page)
+
+                # disponibiliza QIDs já vistos no DOM antes de injetar o JS
+                try:
+                    page.evaluate("arr => { window.__QC_vistos_qid = new Set(arr.map(String)); }", list(vistos_qid_blur))
+                except Exception:
+                    pass
+
+                page.add_script_tag(content=SELECAO_JS)
+                selecao_pronta = True
+                painel.update_selected(0)
+                painel.set_status("Seleção habilitada.", error=False)
+                last_sig = page_signature(page)
+                print("🟩 Seleção habilitada — marque e clique em 'Captar'.")
+
+            elif act == "captar":
+                if not selecao_pronta:
+                    painel.show_block("Clique primeiro em 'Selecionar' para habilitar a seleção das questões.")
+                    print("⚠️ Clique primeiro em 'Filtragem OK'."); continue
+                metadata = painel.get_metadata()
+                assunto_captura = str(metadata.get("assunto") or "").strip()
+                if (not session_only) and not metadata.get("materia"):
+                    painel.show_block("Defina a matéria antes de captar.")
+                    print("Defina a materia antes de captar."); continue
+                if (not session_only) and not metadata.get("assunto"):
+                    painel.show_block("Defina o assunto antes de captar.")
+                    print("Defina o assunto antes de captar."); continue
+                if (not session_only) and not metadata.get("nivel"):
+                    painel.show_block("Defina o nível antes de captar.")
+                    print("Defina o nivel antes de captar."); continue
+                if (not session_only) and subject_map:
+                    allowed_subjects = set(subject_map.get(metadata["materia"], []) or [])
+                    if allowed_subjects and metadata["assunto"] not in allowed_subjects:
+                        painel.show_block("O assunto selecionado não pertence à matéria escolhida no captador.")
+                        print("Assunto invalido para a materia selecionada."); continue
+                selecionados = obter_indices_selecionados(page)
+                if not selecionados:
+                    painel.show_block("Nenhuma questão foi marcada no navegador.")
+                    print("⚠️ Nenhuma questão marcada."); continue
+                painel.set_status("Captando questões...", error=False)
+                try:
+                    cards = page.query_selector_all(SELECTORS["card"])
+                except Exception:
+                    cards = []
+                alvo = [cards[i] for i in selecionados if 0 <= i < len(cards)]
+                total_before_capture = total
+
+                for card in alvo:
+                    #try: card.scroll_into_view_if_needed()
+                    #except Exception: pass
+
+                    # pega QID e pula se já visto
+                    qid_real = get_qid_from_card(card) or ""
+                    if qid_real and (qid_real in vistos_qid or qid_real in vistos_qid_bank):
+                        continue
+
+                    ano = get_text_or_none(card, SELECTORS["ano"])
+                    banca = get_text_or_none(card, SELECTORS["banca"])
+
+                    enun_el = card.query_selector(SELECTORS["enunciado"])
+                    enunciado_text = ""; images_meta_enun = []; enunciado_html = ""
+                    if enun_el:
+                        try:
+                            res = serialize_node_with_markers(enun_el); enunciado_text = res.get("text") or ""; images_meta_enun = res.get("images") or []
+                        except Exception:
+                            enunciado_text = clean(enun_el.inner_text())
+                        try:
+                            enunciado_html = extract_html_with_placeholders(enun_el) or ""
+                        except Exception:
+                            enunciado_html = ""
+
+                    alt_texts = ["", "", "", "", ""]; alt_images_meta = [[], [], [], [], []]
+                    alt_htmls = ["", "", "", "", ""]
+                    try:
+                        alt_nodes = card.query_selector_all(SELECTORS["alternativas"])
+                        for idx, node in enumerate(alt_nodes[:5]):
+                            try:
+                                res = serialize_node_with_markers(node)
+                                alt_texts[idx] = res.get("text") or ""
+                                alt_images_meta[idx] = res.get("images") or []
+                            except Exception:
+                                alt_texts[idx] = clean(node.inner_text()); alt_images_meta[idx] = []
+                    # [NOVO] HTML: preferir o conteúdo real da alternativa (sem o rótulo A/B/C)
+                            try:
+                                sub = node.query_selector(".js-alternative-content") or node
+                                alt_htmls[idx] = extract_html_with_placeholders(sub) or ""
+                            except Exception:
+                                alt_htmls[idx] = ""
+                    except Exception: pass
+                    altA, altB, altC, altD, altE = alt_texts
+                    altA_html, altB_html, altC_html, altD_html, altE_html = alt_htmls
+                    modalidade_detectada = detect_question_modality(alt_texts)
+                    modalidade = modalidade_detectada or MODALIDADE_MULTIPLA_ESCOLHA
+                    if modalidade == MODALIDADE_CERTO_ERRADO:
+                        altA = altA or "Certo"
+                        altB = altB or "Errado"
+                        altC = ""
+                        altD = ""
+                        altE = ""
+                        altA_html = altA_html or "Certo"
+                        altB_html = altB_html or "Errado"
+                        altC_html = ""
+                        altD_html = ""
+                        altE_html = ""
+
+                    if modalidade == MODALIDADE_CERTO_ERRADO:
+                        gabarito = capture_true_false_gabarito(card)
+                        if not gabarito:
+                            qref = qid_real or f"questao_{total + 1}"
+                            append_issue(issues_detected, f"{qref}: gabarito ausente")
+                            continue
+                    else:
+                        gabarito = capture_multiple_choice_gabarito(card)
+
+                    if session_only:
+                        q_folder = (Path(tempfile.gettempdir()) / "captador_qcon_temp" / (qid_real or f"sem_qid_{total+1:04d}"))
+                    else:
+                        q_folder = media_root_path(metadata["materia"]) / (qid_real or f"sem_qid_{total+1:04d}")
+                    ensure_dir(q_folder)
+                    imagem_paths = []; mapa_imagens = {}; imagens_info_out = []
+
+                    # ===== Imagens do enunciado =====
+                    for idx_img, info in enumerate(images_meta_enun, start=1):
+                        src = info.get("src") or ""
+                        placeholder = (info.get("placeholder") or "").strip()
+                        alt = info.get("alt") or ""
+                        width = info.get("width"); height = info.get("height")
+                        qnum = total + 1
+                        base_name = f"Questão {qnum}" if idx_img == 1 else f"Questão {qnum}.{idx_img-1}"
+                        try:
+                            ext = (os.path.splitext(placeholder.split(" ")[0])[1].lower()
+                                   if placeholder and re.search(r"\.(png|jpe?g|gif|webp|svg)", placeholder, flags=re.I)
+                                   else guess_ext_from_url(src))
+                        except Exception: ext = ".png"
+                        dest = q_folder / (base_name + ext)
+                        saved = False
+                        if src.startswith("http"): saved = save_binary(context, src, dest)  # (NOTE: manter como estava no seu script original)
+                        if not saved:
+                            try:
+                                if enun_el:
+                                    img_el = find_img_by_src(enun_el, src)
+                                    if img_el: img_el.scroll_into_view_if_needed(); img_el.screenshot(path=dest.as_posix()); saved = True
+                            except Exception: pass
+                        if saved:
+                            path_str = dest.resolve().as_posix()
+                            imagem_paths.append(path_str)
+                            if placeholder: mapa_imagens[placeholder] = path_str
+                            imagens_info_out.append({"url":src,"alt":alt,"placeholder":placeholder,"width":width,"height":height,"path":path_str,"scope":"enunciado"})
+
+                    # ===== Texto associado =====
+                    texto_assoc, assoc_imagem_paths, assoc_imagens_info, texto_assoc_html = revelar_e_capturar_texto_associado(
+                        card, context, q_folder, total
+                    )
+
+                    # ===== Imagens das alternativas =====
+                    letras = ["A","B","C","D","E"]
+                    for idx_alt, images_meta in enumerate(alt_images_meta):
+                        letra = letras[idx_alt]
+                        alt_node = None
+                        try: alt_node = card.query_selector_all(SELECTORS["alternativas"])[idx_alt]
+                        except Exception: alt_node = None
+                        for j, info in enumerate(images_meta, start=1):
+                            src = info.get("src") or ""
+                            placeholder = (info.get("placeholder") or "").strip()
+                            alt = info.get("alt") or ""
+                            width = info.get("width"); height = info.get("height")
+                            qnum = total + 1
+                            base_name = f"Questão {qnum} - Alt {letra}" if j == 1 else f"Questão {qnum} - Alt {letra}.{j}"
+                            try:
+                                ext = (os.path.splitext(placeholder.split(" ")[0])[1].lower()
+                                       if placeholder and re.search(r"\.(png|jpe?g|gif|webp|svg)", placeholder, flags=re.I)
+                                       else guess_ext_from_url(src))
+                            except Exception: ext = ".png"
+                            dest = q_folder / (base_name + ext)
+                            saved = False
+                            if src.startswith("http"): saved = save_binary(context, src, dest)
+                            if not saved:
+                                try:
+                                    if alt_node:
+                                        img_el = find_img_by_src(alt_node, src)
+                                        if img_el: img_el.scroll_into_view_if_needed(); img_el.screenshot(path=dest.as_posix()); saved = True
+                                except Exception: pass
+                            if saved:
+                                path_str = dest.resolve().as_posix()
+                                imagem_paths.append(path_str)
+                                if placeholder: mapa_imagens[placeholder] = path_str
+                                imagens_info_out.append({"url":src,"alt":alt,"placeholder":placeholder,"width":width,"height":height,"path":path_str,"scope":f"alternativa_{letra}"})
+
+                    registro = {
+                        "Ano": ano or "",
+                        "Banca": banca or "",
+                        "Enunciado": enunciado_text or "",
+                        "AlternativaA": altA or "",
+                        "AlternativaB": altB or "",
+                        "AlternativaC": altC or "",
+                        "AlternativaD": altD or "",
+                        "AlternativaE": altE or "",
+                        "Modalidade": modalidade,
+                        "Gabarito": gabarito,
+                        "Imagens": imagem_paths,
+                        "MapaImagens": mapa_imagens,
+                        "ImagensInfo": imagens_info_out,
+                        # Campos do Texto associado (texto + imagens + HTML)
+                        "TextoAssociado": texto_assoc or "",
+                        "TextoAssociadoImagens": assoc_imagem_paths,
+                        "TextoAssociadoMapaImagens": [{"path": p, "scope": "texto_associado"} for p in assoc_imagem_paths],
+                        "TextoAssociadoImagensInfo": assoc_imagens_info,
+                        "QID": qid_real,
+                    # [NOVO] Campos HTML preservando formatação
+                        "EnunciadoHTML": enunciado_html or "",
+                        "AlternativaAHTML": altA_html or "",
+                        "AlternativaBHTML": altB_html or "",
+                        "AlternativaCHTML": altC_html or "",
+                        "AlternativaDHTML": altD_html or "",
+                        "AlternativaEHTML": altE_html or "",
+                        "TextoAssociadoHTML": texto_assoc_html or "",
+                    }
+                    registro["Materia"] = metadata.get("materia", "")
+                    registro["Assunto"] = metadata.get("assunto", "")
+                    registro["Nivel"] = metadata.get("nivel", "")
+                    registro["Modalidade"] = modalidade
+                    registro["MediaDir"] = q_folder.resolve().as_posix()
+                    if has_blocking_question_issues(registro):
+                        append_issue(issues_detected, f"{qid_real or f'questao_{total + 1}'}: campos obrigatórios ausentes na captura")
+                        continue
+                    if not session_only:
+                        try:
+                            save_question_to_bank(metadata["materia"], metadata["assunto"], metadata["nivel"], registro)
+                        except Exception as exc:
+                            append_issue(issues_detected, f"{qid_real or f'questao_{total + 1}'}: falha ao salvar no banco", exc)
+                            continue
+
+                    # ====== ALTERAÇÃO ÚNICA: deduplicar SOMENTE por QID ======
+                    if qid_real:
+                        vistos_qid.add(str(qid_real))
+                        vistos_qid_blur.add(str(qid_real))
+                    dados.append(registro)
+                    total += 1
+                    painel.update_total(total)
+                    critical_issues = detect_question_issues(registro)
+                    if critical_issues:
+                        qref = qid_real or f"questao_{total}"
+                        append_issue(issues_detected, f"{qref}: {', '.join(critical_issues)}")
+                    # ====== FIM DA ALTERAÇÃO ÚNICA ======
+
+                    # envia set atualizado para bloquear duplicados ainda visíveis
+                try:
+                    page.evaluate("arr => { window.__QC_vistos_qid = new Set(arr.map(String)); }", list(vistos_qid_blur))
+                    page.evaluate("() => window.__QC_markDuplicatesByQID && window.__QC_markDuplicatesByQID()")
+                except Exception:
+                    pass
+
+                try:
+                    page.evaluate("() => window.__QC_limparSelecao && window.__QC_limparSelecao()")
+                except Exception: pass
+                painel.update_selected(0)  # limpa seleção (desabilita "Captar")
+                if total > total_before_capture:
+                    painel.mark_subject_as_captured(assunto_captura, total - total_before_capture)
+                painel.set_status(f"Captura concluída. Total nesta execução: {total}", error=False)
+
+            elif act == "concluido":
+                if session_only and session_output is not None:
+                    try:
+                        save_json_atomic(session_output, dados)
+                    except Exception:
+                        pass
+                print("\nCaptador encerrado.")
+                running = False
+                break
+
+            elif act == "sair":
+                running = False
+                break
+
+            time.sleep(0.05)
+
+    try: painel.root.destroy()
+    except Exception: pass
+    report_path = persist_issue_report(issues_detected, session_only=session_only)
+    if report_path is not None:
+        print(f"Alertas da captura salvos em: {report_path.as_posix()}")
+
+if __name__ == "__main__":
+            # [AJUSTE #4] Geração de log APENAS se ocorrer erro
+    try:
+        main()
+    except Exception:
+        try:
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+            ensure_dir(LOGS_DIR)  # cria só agora, no erro
+            log_path = LOGS_DIR / f"erro-{ts}.txt"
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(traceback.format_exc())
+            print(f"\n❌ Ocorreu um erro. Um log foi salvo em: {log_path.as_posix()}")
+        except Exception:
+            pass
+            # Opcionalmente, não relança para o .exe não encerrar com stack trace
+        # raise
+
